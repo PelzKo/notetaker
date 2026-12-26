@@ -136,10 +136,11 @@ for cal in service.calendarList().list().execute().get("items", []):
 EOF
 ```
 
-Open `google_calendar.py` and update `INCLUDED_CALENDARS` to match exactly:
+Your primary calendar is always included. List any others in `.env`, exactly as printed
+and separated by commas (keep the quotes):
 
-```python
-INCLUDED_CALENDARS = {"CALENDAR1", "CALENDAR2", "CALENDAR3"}
+```
+CALENDAR_NAMES="CALENDAR1,CALENDAR2,CALENDAR3"
 ```
 
 ### 4d. Copy credentials to server
@@ -202,10 +203,10 @@ NOTION_DATABASE_ID=abc1def2abc1def2abc1def2abc1def2
 
 ### How the sync works
 
-- **MariaDB → Notion (real-time):** every time you add, edit, complete, or delete a task via Telegram, the change is pushed to Notion immediately.
+- **MariaDB → Notion (real-time):** every time you add, edit, complete, or delete a task via Telegram, the change is queued and pushed to Notion in the background within seconds. If Notion is unavailable, the bot retries every 5 minutes.
 - **Notion → MariaDB (daily + on-demand):** each morning the scheduler pulls any changes made directly in Notion and applies them to MariaDB. Use `/sync` in Telegram to trigger this manually at any time.
 - **New pages in Notion:** if you create a row directly in the Notion database (without a Task ID), it will be imported as a new task in MariaDB on the next sync.
-- **Conflict resolution:** if a Notion page was edited more recently than the last sync watermark, Notion wins. Otherwise the MariaDB value is kept.
+- **Conflict resolution:** if a Notion page was edited more recently than the last sync watermark, Notion wins. Otherwise the MariaDB value is kept. A change made in Telegram that hasn't reached Notion yet always wins.
 
 ## 6. Deploy the bot
 

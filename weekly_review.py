@@ -9,23 +9,9 @@ Cron entry:
 """
 from datetime import date, datetime
 
-import httpx
-
-import config
 import db
 from formatting import CATEGORY_EMOJI
-from parsing import split_message
-
-
-def _send(text: str, reply_markup: dict | None = None) -> None:
-    url = f"https://api.telegram.org/bot{config.TELEGRAM_TOKEN}/sendMessage"
-    chunks = split_message(text)
-    for i, chunk in enumerate(chunks):
-        payload: dict = {"chat_id": config.TELEGRAM_CHAT_ID, "text": chunk}
-        if reply_markup is not None and i == len(chunks) - 1:
-            payload["reply_markup"] = reply_markup
-        resp = httpx.post(url, json=payload, timeout=15)
-        resp.raise_for_status()
+from telegram_send import send
 
 
 def _stale_keyboard(task_id: int) -> dict:
@@ -66,36 +52,35 @@ def _format_stale(task: dict) -> str:
 
 
 def main() -> None:
-    db.init_db()
     today = date.today()
     header = f"📊 Weekly review — {today.strftime('%a %d %b %Y')}"
-    _send(header)
+    send(header)
 
     stats = db.get_done_stats_by_category(7)
     total_done = sum(int(r["done"]) for r in stats)
-    _send(_format_done_stats(stats, total_done))
+    send(_format_done_stats(stats, total_done))
 
     oldest = db.get_oldest_open_tasks(limit=5)
     oldest = [t for t in oldest if _age_days(t) >= 30]
     if oldest:
-        _send(f"🧹 Top {len(oldest)} oldest open tasks (30+ days). Triage time:")
+        send(f"🧹 Top {len(oldest)} oldest open tasks (30+ days). Triage time:")
         for t in oldest:
-            _send(_format_stale(t), reply_markup=_stale_keyboard(t["id"]))
+            send(_format_stale(t), reply_markup=_stale_keyboard(t["id"]))
 
     # 14+ day stale list (excluding the ones we already showed above)
     shown_ids = {t["id"] for t in oldest}
     everything = db.get_open_tasks()
     stale_14 = [t for t in everything if _age_days(t) >= 14 and not t.get("due_date") and t["id"] not in shown_ids]
     if stale_14:
-        _send(f"📌 Other tasks open 14+ days ({len(stale_14)}):")
+        send(f"📌 Other tasks open 14+ days ({len(stale_14)}):")
         # Cap to a reasonable number to avoid spam
         for t in stale_14[:15]:
-            _send(_format_stale(t), reply_markup=_stale_keyboard(t["id"]))
+            send(_format_stale(t), reply_markup=_stale_keyboard(t["id"]))
         if len(stale_14) > 15:
-            _send(f"…and {len(stale_14) - 15} more.")
+            send(f"…and {len(stale_14) - 15} more.")
 
     if not stats and not oldest and not stale_14:
-        _send("✨ Nothing to triage. Inbox zero vibes.")
+        send("✨ Nothing to triage. Inbox zero vibes.")
 
 
 if __name__ == "__main__":

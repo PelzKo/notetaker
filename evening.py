@@ -10,24 +10,10 @@ Cron entry:
 """
 from datetime import date, datetime
 
-import httpx
-
-import config
 import db
 import google_calendar
-from formatting import CATEGORY_EMOJI, fmt_date
-from parsing import split_message
-
-
-def _send(text: str, reply_markup: dict | None = None) -> None:
-    url = f"https://api.telegram.org/bot{config.TELEGRAM_TOKEN}/sendMessage"
-    chunks = split_message(text)
-    for i, chunk in enumerate(chunks):
-        payload: dict = {"chat_id": config.TELEGRAM_CHAT_ID, "text": chunk}
-        if reply_markup is not None and i == len(chunks) - 1:
-            payload["reply_markup"] = reply_markup
-        resp = httpx.post(url, json=payload, timeout=15)
-        resp.raise_for_status()
+from formatting import CATEGORY_EMOJI
+from telegram_send import send
 
 
 def _today_done() -> list[dict]:
@@ -84,8 +70,6 @@ def _format_calendar_preview(events: dict) -> str:
 
 
 def main() -> None:
-    db.init_db()
-
     today_done = _today_done()
     open_today = db.get_open_tasks_due_today()
     cal = google_calendar.get_events()
@@ -103,13 +87,13 @@ def main() -> None:
     blocks.append(_format_calendar_preview(cal))
     blocks.append("")
 
-    _send("\n".join(blocks).rstrip())
+    send("\n".join(blocks).rstrip())
 
     # Each open task gets its own message so the inline keyboard targets that task.
     for t in open_today:
-        _send(_format_open_today(t), reply_markup=_open_today_keyboard(t["id"]))
+        send(_format_open_today(t), reply_markup=_open_today_keyboard(t["id"]))
 
-    _send("📝 Anything to capture? Send a message — I'll add it to your list.")
+    send("📝 Anything to capture? Send a message — I'll add it to your list.")
 
 
 if __name__ == "__main__":

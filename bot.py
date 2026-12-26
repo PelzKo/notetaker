@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import re
+import secrets
 import traceback
 from datetime import date, datetime, timedelta
 
@@ -13,12 +14,14 @@ from telegram import (
     ReplyKeyboardMarkup,
     Update,
 )
+from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
@@ -53,6 +56,8 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s — %(message)s",
     level=logging.INFO,
 )
+# httpx logs every request URL at INFO, and Telegram URLs contain the bot token
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
 EDIT_FIELDS = {"title", "category", "date", "due", "priority"}
@@ -95,32 +100,43 @@ async def _edit_long(query, text: str, reply_markup=None) -> None:
 # ---------------------------------------------------------------------------
 
 def _authorized(update: Update) -> bool:
-    return update.effective_chat.id == config.TELEGRAM_CHAT_ID
+    # Handlers rely on update.message, which e.g. edited messages don't have
+    return update.message is not None and update.message.chat.id == config.TELEGRAM_CHAT_ID
 
 
 # ---------------------------------------------------------------------------
-# Notion sync helpers (fire-and-forget, never crash the bot)
+# Notion push worker
+#
+# db.py queues every change that Notion should see. The worker sends the queue in
+# the background, so replies don't wait for Notion and failed pushes are retried.
 # ---------------------------------------------------------------------------
 
-def _sync_task_to_notion(task_id: int) -> None:
-    """Push the current DB state of task_id to Notion."""
-    task = db.get_task(task_id)
-    if not task:
-        return
-    page_id = task.get("notion_page_id")
-    if page_id:
-        synced_at = notion.update_page(page_id, task)
-        if synced_at:
-            db.set_notion_page_id(task_id, page_id, synced_at)
-    else:
-        page_id, synced_at = notion.create_page(task)
-        if page_id:
-            db.set_notion_page_id(task_id, page_id, synced_at)
+_NOTION_RETRY_SECONDS = 300
+_notion_wake = asyncio.Event()
+_notion_lock = asyncio.Lock()  # only one push or sync at a time
 
 
-def _archive_task_in_notion(page_id: str | None) -> None:
-    if page_id:
-        notion.archive_page(page_id)
+async def _push_to_notion() -> tuple[int, int]:
+    async with _notion_lock:
+        return await asyncio.to_thread(notion.push_pending)
+
+
+async def _notion_worker() -> None:
+    """Push queued changes after every update, and every few minutes to retry failures."""
+    while True:
+        _notion_wake.clear()
+        try:
+            await _push_to_notion()
+        except Exception:  # noqa: BLE001 - the worker must survive anything
+            log.exception("Notion push failed")
+        try:
+            await asyncio.wait_for(_notion_wake.wait(), _NOTION_RETRY_SECONDS)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _wake_notion_worker(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    _notion_wake.set()
 
 
 # ---------------------------------------------------------------------------
@@ -171,18 +187,36 @@ def _category_picker_markup(task_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def _undo_markup(task_ids: list[int]) -> InlineKeyboardMarkup:
-    csv = ",".join(str(i) for i in task_ids)
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("↩️ Undo", callback_data=f"undo:{csv}")
-    ]])
+_CALLBACK_DATA_MAX = 64  # bytes, Telegram's limit
+_UNDO_BATCHES_MAX = 50
+UNDO_BATCHES: dict[str, str] = {}  # key → payload that is too long for a button
+
+
+def _undo_button(action: str, payload: str) -> InlineKeyboardMarkup:
+    """Undo button carrying payload, or a reference to it if it's too long."""
+    data = f"{action}:{payload}"
+    if len(data) > _CALLBACK_DATA_MAX:
+        key = secrets.token_hex(4)
+        UNDO_BATCHES[key] = payload
+        while len(UNDO_BATCHES) > _UNDO_BATCHES_MAX:
+            UNDO_BATCHES.pop(next(iter(UNDO_BATCHES)))
+        data = f"{action}:@{key}"
+    return InlineKeyboardMarkup([[InlineKeyboardButton("↩️ Undo", callback_data=data)]])
+
+
+def _undo_payload(data: str) -> str | None:
+    """Payload of an undo button. None if it was only in memory and is gone."""
+    payload = data.split(":", 1)[1]
+    return UNDO_BATCHES.get(payload[1:]) if payload.startswith("@") else payload
+
+
+def _undo_markup(done: list[tuple[int, int | None]]) -> InlineKeyboardMarkup:
+    """done: (task_id, ID of the next instance if the task is recurring)."""
+    return _undo_button("undo", ",".join(f"{t}>{n}" if n else str(t) for t, n in done))
 
 
 def _undrop_markup(task_ids: list[int]) -> InlineKeyboardMarkup:
-    csv = ",".join(str(i) for i in task_ids)
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("↩️ Undo", callback_data=f"undrop:{csv}")
-    ]])
+    return _undo_button("undrop", ",".join(str(i) for i in task_ids))
 
 
 # ---------------------------------------------------------------------------
@@ -265,7 +299,7 @@ async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     url_only = url_capture.detect_url_only(raw)
     if url_only:
         await update.message.reply_text("⏳ Fetching link…")
-        title = url_capture.fetch_title(url_only)
+        title = await asyncio.to_thread(url_capture.fetch_title, url_only)
         if title:
             parse_input = f"Read: {title}\n{url_only}"
     elif update.message.forward_origin is not None:
@@ -275,7 +309,7 @@ async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text("⏳ Parsing…")
 
-    parsed = claude_client.parse_task(parse_input)
+    parsed = await asyncio.to_thread(claude_client.parse_task, parse_input)
     title = parsed["title"]
     category = parsed["category"]
     due_date_str = parsed.get("due_date")
@@ -287,7 +321,6 @@ async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         raw, title, category, due_date,
         is_priority=is_priority,
     )
-    _sync_task_to_notion(task_id)
 
     task = db.get_task(task_id)
     await _send_added_reply(
@@ -316,7 +349,7 @@ async def _handle_done_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tex
 async def _mark_done_ids(message, ids: list[int], *, allowed: set[int] | None = None):
     """Mark tasks done and reply with a summary + undo button.
     If `allowed` is given, IDs outside it are rejected as 'not in list'."""
-    marked: list[tuple[int, str]] = []  # (task_id, title)
+    marked: list[tuple[int, int | None, str]] = []  # (task_id, next instance ID, title)
     failed: list[str] = []
     for task_id in ids:
         if allowed is not None and task_id not in allowed:
@@ -326,23 +359,20 @@ async def _mark_done_ids(message, ids: list[int], *, allowed: set[int] | None = 
         if not task:
             failed.append(f"#{task_id} (not found)")
             continue
-        transitioned, new_id = db.mark_done_ex(task_id)
+        transitioned, new_id = db.mark_done(task_id)
         if transitioned:
-            marked.append((task_id, task["title"]))
-            _sync_task_to_notion(task_id)
-            if new_id is not None:
-                _sync_task_to_notion(new_id)
+            marked.append((task_id, new_id, task["title"]))
         else:
             failed.append(f"{task['title']} (already done)")
 
     lines = []
     if marked:
-        lines.append("✅ Done:\n" + "\n".join(f"  • {t}" for _, t in marked))
+        lines.append("✅ Done:\n" + "\n".join(f"  • {t}" for _, _, t in marked))
     if failed:
         lines.append("⚠️ Couldn't mark:\n" + "\n".join(f"  • {t}" for t in failed))
     text_out = "\n\n".join(lines) or "Nothing changed."
 
-    reply_markup = _undo_markup([tid for tid, _ in marked]) if marked else None
+    reply_markup = _undo_markup([(tid, new_id) for tid, new_id, _ in marked]) if marked else None
     await _reply_long(message, text_out, reply_markup=reply_markup)
 
 
@@ -413,7 +443,6 @@ def _drop_task(ctx: ContextTypes.DEFAULT_TYPE, task: dict) -> None:
     while len(dropped) > _DROPPED_MAX:
         dropped.pop(next(iter(dropped)))
     db.delete_task(task["id"])
-    _archive_task_in_notion(task.get("notion_page_id"))
 
 
 async def cmd_drop(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -556,7 +585,6 @@ async def _edit_field(update: Update, task_id: int, field: str, value: str,
             await update.message.reply_text("Use: on or off" + retry)
             return False
 
-    _sync_task_to_notion(task_id)
     await update.message.reply_text(_updated_text(db.get_task(task_id)))
     return True
 
@@ -629,12 +657,11 @@ async def handle_edit_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     cat = match_category(text)
     if cat is not None:
         db.update_task(task_id, category=cat)
-        _sync_task_to_notion(task_id)
         await update.message.reply_text(f"✅ Category updated to {cat}.")
         return True
 
     await update.message.reply_text("⏳ Re-parsing…")
-    parsed = claude_client.parse_task(text)
+    parsed = await asyncio.to_thread(claude_client.parse_task, text)
     due_date = date.fromisoformat(parsed["due_date"]) if parsed.get("due_date") else None
     db.update_task(
         task_id,
@@ -643,7 +670,6 @@ async def handle_edit_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         due_date=due_date,
         is_priority=bool(parsed.get("is_priority", False)),
     )
-    _sync_task_to_notion(task_id)
     await update.message.reply_text(_updated_text(db.get_task(task_id)))
     return True
 
@@ -680,7 +706,6 @@ async def cmd_defer(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if new_due is None:
         await update.message.reply_text(f"Task #{task_id} not found.")
         return
-    _sync_task_to_notion(task_id)
     await update.message.reply_text(f"📅 Deferred #{task_id} to {fmt_date(new_due)}.")
 
 
@@ -786,7 +811,6 @@ async def cmd_repeat(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     if raw_pattern.lower() == "off":
         db.update_task(task_id, recurrence=None)
-        _sync_task_to_notion(task_id)
         await update.message.reply_text(f"🔁 Recurrence cleared for #{task_id}.")
         return
     pattern = normalize_recurrence(raw_pattern)
@@ -794,7 +818,6 @@ async def cmd_repeat(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Invalid pattern '{raw_pattern}'.\n\n{RECURRENCE_HELP}")
         return
     db.update_task(task_id, recurrence=pattern)
-    _sync_task_to_notion(task_id)
     await update.message.reply_text(f"🔁 #{task_id} repeats: {pattern}.")
 
 
@@ -857,7 +880,7 @@ def _format_next_card(task: dict) -> str:
 async def cmd_next(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not _authorized(update):
         return
-    cal = google_calendar.get_events()
+    cal = await asyncio.to_thread(google_calendar.get_events)
     in_meeting = _currently_in_meeting(cal)
     if in_meeting:
         await update.message.reply_text(
@@ -902,7 +925,6 @@ async def cmd_priority(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     else:
         new_val = not bool(task.get("is_priority"))
     db.set_priority(task_id, new_val)
-    _sync_task_to_notion(task_id)
     icon = "⭐" if new_val else "☆"
     await update.message.reply_text(
         f"{icon} Priority {'on' if new_val else 'off'} for #{task_id}: {task['title']}"
@@ -1163,8 +1185,11 @@ async def cmd_sync(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
         return
     await update.message.reply_text("🔄 Pulling changes from Notion…")
-    changes = notion.sync_from_notion()
-    if changes:
+    async with _notion_lock:
+        changes = await asyncio.to_thread(notion.sync_from_notion)
+    if changes is None:
+        await update.message.reply_text("⚠️ Couldn't read from Notion. Please try again later.")
+    elif changes:
         await _reply_long(
             update.message, "✅ Synced from Notion:\n" + "\n".join(f"• {c}" for c in changes)
         )
@@ -1184,29 +1209,16 @@ async def cmd_pushnotion(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     args = ctx.args or []
     include_done = bool(args and args[0].lower() == "all")
-    rows = db.get_tasks_without_notion_page()
-    if not include_done:
-        rows = [r for r in rows if not r.get("is_done")]
-    if not rows:
+    count = db.queue_tasks_without_notion_page(include_done)
+    if not count:
         await update.message.reply_text("✅ Nothing to push — all tasks already in Notion.")
         return
 
-    await update.message.reply_text(f"📤 Pushing {len(rows)} task(s) to Notion…")
-    pushed = 0
-    failed = 0
-    for i, t in enumerate(rows, 1):
-        page_id, synced_at = notion.create_page(t)
-        if page_id:
-            db.set_notion_page_id(t["id"], page_id, synced_at)
-            pushed += 1
-        else:
-            failed += 1
-        if len(rows) > 20 and i % 10 == 0 and i < len(rows):
-            await update.message.reply_text(f"… {i}/{len(rows)}")
-        await asyncio.sleep(0.35)
+    await update.message.reply_text(f"📤 Pushing {count} task(s) to Notion…")
+    pushed, failed = await _push_to_notion()
     msg = f"📤 Pushed {pushed} task(s) to Notion."
     if failed:
-        msg += f" ({failed} failed)"
+        msg += f" ({failed} failed, see the log)"
     await update.message.reply_text(msg)
 
 
@@ -1218,11 +1230,11 @@ async def cmd_pushnotion(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 MEDIA_BUFFER: dict[tuple[int, str], dict] = {}
 
 
-def _create_task_for_caption(caption: str | None) -> tuple[int, str | None, str]:
+async def _create_task_for_caption(caption: str | None) -> tuple[int, str | None, str]:
     """Create a task from a caption, or a placeholder if none. Returns (task_id, parse_error, raw_text)."""
     if caption and caption.strip():
         raw = caption.strip()
-        parsed = claude_client.parse_task(raw)
+        parsed = await asyncio.to_thread(claude_client.parse_task, raw)
         title = parsed["title"]
         category = parsed["category"]
         due_str = parsed.get("due_date")
@@ -1237,9 +1249,9 @@ def _create_task_for_caption(caption: str | None) -> tuple[int, str | None, str]
     return task_id, None, "📎 (attachment)"
 
 
-def _update_task_from_caption(task_id: int, caption: str) -> str | None:
+async def _update_task_from_caption(task_id: int, caption: str) -> str | None:
     """Re-parse caption and overwrite title/category/date/priority on the task."""
-    parsed = claude_client.parse_task(caption.strip())
+    parsed = await asyncio.to_thread(claude_client.parse_task, caption.strip())
     due_str = parsed.get("due_date")
     due_date = date.fromisoformat(due_str) if due_str else None
     db.update_task(
@@ -1285,31 +1297,29 @@ async def _process_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE,
         first = False
         async with buf["lock"]:
             if buf["task_id"] is None:
-                tid, err, _ = _create_task_for_caption(caption)
+                tid, err, _ = await _create_task_for_caption(caption)
                 buf["task_id"] = tid
                 buf["parse_error"] = err
                 first = True
             else:
                 # If this album item carries the caption, retrofit the task title
                 if caption and caption.strip():
-                    err = _update_task_from_caption(buf["task_id"], caption)
+                    err = await _update_task_from_caption(buf["task_id"], caption)
                     if err and not buf["parse_error"]:
                         buf["parse_error"] = err
             task_id = buf["task_id"]
 
         db.add_attachment(task_id, file_id, file_unique_id, kind, file_name, mime_type, caption)
-        _sync_task_to_notion(task_id)
 
         if first:
             # Schedule the reply asynchronously so the next album item can be
             # processed immediately even when PTB processes updates sequentially.
-            asyncio.create_task(_delayed_album_reply(msg, key, task_id, buf))
+            ctx.application.create_task(_delayed_album_reply(msg, key, task_id, buf), update=update)
         return
 
     # Single message (no album)
-    task_id, parse_error, _ = _create_task_for_caption(caption)
+    task_id, parse_error, _ = await _create_task_for_caption(caption)
     db.add_attachment(task_id, file_id, file_unique_id, kind, file_name, mime_type, caption)
-    _sync_task_to_notion(task_id)
     task = db.get_task(task_id)
     await _send_added_reply(
         msg.reply_text,
@@ -1362,7 +1372,11 @@ async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if query.from_user.id != config.TELEGRAM_CHAT_ID:
         await query.answer("Unauthorized.")
         return
-    await query.answer()
+    try:
+        await query.answer()
+    except TelegramError as e:
+        # Fails for buttons pressed while the bot was down; still do what was asked
+        log.warning("Couldn't answer callback query: %s", e)
 
     data = query.data or ""
 
@@ -1399,7 +1413,6 @@ async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text(f"Unknown category: {cat}")
             return
         db.update_task(task_id, category=cat)
-        _sync_task_to_notion(task_id)
         task = db.get_task(task_id)
         if not task:
             await query.message.reply_text(f"Task #{task_id} not found.")
@@ -1436,11 +1449,9 @@ async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
 
         if action == "done":
-            transitioned, new_id = db.mark_done_ex(task_id)
+            transitioned, new_id = db.mark_done(task_id)
             if transitioned:
-                _sync_task_to_notion(task_id)
                 if new_id is not None:
-                    _sync_task_to_notion(new_id)
                     text = (f"✅ Done #{task_id}: {task['title']}\n"
                             f"🔁 Next instance queued as #{new_id}.")
                 else:
@@ -1480,7 +1491,6 @@ async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text(f"Unknown action: {action}")
             return
 
-        _sync_task_to_notion(task_id)
         new_task = db.get_task(task_id)
         if not new_task:
             return
@@ -1497,15 +1507,22 @@ async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("undo:"):
-        ids_str = data.split(":", 1)[1]
-        ids = [int(x) for x in ids_str.split(",") if x.strip().isdigit()]
+        payload = _undo_payload(data)
+        if payload is None:
+            await query.message.reply_text("⚠️ This undo is no longer available.")
+            return
         reopened: list[str] = []
-        for tid in ids:
-            if db.mark_open(tid):
-                _sync_task_to_notion(tid)
-                t = db.get_task(tid)
-                if t:
-                    reopened.append(t["title"])
+        for item in payload.split(","):
+            raw_id, _, raw_next = item.partition(">")
+            if not db.mark_open(int(raw_id)):
+                continue
+            t = db.get_task(int(raw_id))
+            if t:
+                reopened.append(t["title"])
+            # Completing a recurring task queued its next instance; take that back too
+            next_task = db.get_task(int(raw_next)) if raw_next else None
+            if next_task and not next_task["is_done"]:
+                _drop_task(ctx, next_task)
         if reopened:
             text = "↩️ Reopened:\n" + "\n".join(f"  • {t}" for t in reopened)
         else:
@@ -1518,7 +1535,11 @@ async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("undrop:"):
-        ids = [int(x) for x in data.split(":", 1)[1].split(",") if x.strip().isdigit()]
+        payload = _undo_payload(data)
+        if payload is None:
+            await query.message.reply_text("⚠️ This undo is no longer available.")
+            return
+        ids = [int(x) for x in payload.split(",")]
         dropped: dict = ctx.user_data.get("dropped", {})
         restored: list[str] = []
         failed: list[str] = []
@@ -1529,7 +1550,6 @@ async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 continue
             task, attachments = snap
             if db.restore_task(task, attachments):
-                _sync_task_to_notion(tid)
                 restored.append(f"#{tid} {task['title']}")
             else:
                 failed.append(f"#{tid} (ID already in use)")
@@ -1624,6 +1644,11 @@ def _error_location(err: BaseException) -> str | None:
 
 async def _on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE):
     err = ctx.error
+    # Failed polls arrive here without an update. PTB retries them by itself.
+    # (BadRequest is a NetworkError subclass, but means our request was wrong.)
+    if update is None and isinstance(err, NetworkError) and not isinstance(err, BadRequest):
+        log.warning("Telegram unreachable, polling will retry: %s", err)
+        return
     log.error("Unhandled error while processing update", exc_info=err)
     lines = ["⚠️ Something went wrong.", "", f"Error: {type(err).__name__}: {str(err)[:1500] or '(no message)'}"]
     where = _error_location(err)
@@ -1646,6 +1671,7 @@ async def _on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE):
 # ---------------------------------------------------------------------------
 
 async def _post_init(app):
+    app.bot_data["notion_worker"] = asyncio.create_task(_notion_worker())
     await app.bot.set_my_commands([
         BotCommand("list", "Show open tasks"),
         BotCommand("listtext", "Compact text-only task list"),
@@ -1671,12 +1697,17 @@ async def _post_init(app):
     ])
 
 
+async def _post_stop(app):
+    app.bot_data["notion_worker"].cancel()
+
+
 def main():
     db.init_db()
     app = (
         ApplicationBuilder()
         .token(config.TELEGRAM_TOKEN)
         .post_init(_post_init)
+        .post_stop(_post_stop)
         .build()
     )
 
@@ -1707,10 +1738,12 @@ def main():
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
     app.add_handler(MessageHandler(filters.COMMAND, cmd_unknown))
+    app.add_handler(TypeHandler(Update, _wake_notion_worker), group=1)  # runs after the handlers above
     app.add_error_handler(_on_error)
 
     log.info("Bot starting…")
-    app.run_polling(drop_pending_updates=True)
+    # Messages sent while the bot was down are kept and handled now
+    app.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY])
 
 
 if __name__ == "__main__":

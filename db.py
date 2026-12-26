@@ -5,6 +5,15 @@ from datetime import date, datetime, timedelta
 from parsing import add_months
 
 
+# Fields mirrored to Notion. Changing one of them queues the task for a push.
+_NOTION_FIELDS = {"title", "category", "due_date", "is_priority", "recurrence"}
+
+
+def _queued() -> int:
+    """1 if changes should be queued for Notion, 0 if Notion isn't configured."""
+    return int(bool(config.NOTION_API_KEY and config.NOTION_DATABASE_ID))
+
+
 def _conn():
     return pymysql.connect(
         host=config.DB_HOST,
@@ -37,7 +46,8 @@ def init_db():
                     notion_synced_at DATETIME NULL DEFAULT NULL,
                     recurrence VARCHAR(40) NULL DEFAULT NULL,
                     remind_at DATETIME NULL DEFAULT NULL,
-                    remind_sent BOOLEAN NOT NULL DEFAULT FALSE
+                    remind_sent BOOLEAN NOT NULL DEFAULT FALSE,
+                    notion_pending INT NOT NULL DEFAULT 0
                 ) CHARACTER SET utf8mb4
             """)
             # Migrate existing installations
@@ -48,7 +58,14 @@ def init_db():
                     ADD COLUMN IF NOT EXISTS is_priority BOOLEAN NOT NULL DEFAULT FALSE,
                     ADD COLUMN IF NOT EXISTS recurrence VARCHAR(40) NULL DEFAULT NULL,
                     ADD COLUMN IF NOT EXISTS remind_at DATETIME NULL DEFAULT NULL,
-                    ADD COLUMN IF NOT EXISTS remind_sent BOOLEAN NOT NULL DEFAULT FALSE
+                    ADD COLUMN IF NOT EXISTS remind_sent BOOLEAN NOT NULL DEFAULT FALSE,
+                    ADD COLUMN IF NOT EXISTS notion_pending INT NOT NULL DEFAULT 0
+            """)
+            # Notion pages of deleted tasks that still have to be archived
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS notion_archive_queue (
+                    page_id VARCHAR(36) PRIMARY KEY
+                ) CHARACTER SET utf8mb4
             """)
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS attachments (
@@ -70,15 +87,16 @@ def init_db():
 def add_task(raw_text: str, title: str, category: str, due_date: date | None,
              is_priority: bool = False,
              recurrence: str | None = None,
-             remind_at: datetime | None = None) -> int:
+             remind_at: datetime | None = None,
+             notion_page_id: str | None = None) -> int:
     with _conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO tasks (raw_text, title, category, due_date, is_priority, "
-                "recurrence, remind_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                "recurrence, remind_at, notion_page_id, notion_pending) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (raw_text, title, category, due_date, bool(is_priority),
-                 recurrence, remind_at),
+                 recurrence, remind_at, notion_page_id, _queued()),
             )
             return conn.insert_id()
 
@@ -217,21 +235,16 @@ def compute_next_due(recurrence: str, base: date) -> date | None:
     return None
 
 
-def mark_done(task_id: int) -> bool:
+def mark_done(task_id: int, *, from_notion: bool = False) -> tuple[bool, int | None]:
     """Mark a task done. If it's recurring, also spawn the next instance.
-    Returns True if the original task transitioned from open to done."""
-    transitioned, _ = mark_done_ex(task_id)
-    return transitioned
-
-
-def mark_done_ex(task_id: int) -> tuple[bool, int | None]:
-    """Like mark_done but also returns the spawned next-instance task ID
-    when the completed task was recurring."""
+    Returns (whether the task went from open to done, ID of the next instance).
+    from_notion=True: the change came from Notion, so don't queue it for a push."""
     with _conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "UPDATE tasks SET is_done = TRUE, done_at = %s WHERE id = %s AND is_done = FALSE",
-                (datetime.now(), task_id),
+                "UPDATE tasks SET is_done = TRUE, done_at = %s, "
+                "notion_pending = notion_pending + %s WHERE id = %s AND is_done = FALSE",
+                (datetime.now(), 0 if from_notion else _queued(), task_id),
             )
             if cur.rowcount == 0:
                 return False, None
@@ -329,15 +342,24 @@ def mark_open(task_id: int) -> bool:
     with _conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "UPDATE tasks SET is_done = FALSE, done_at = NULL WHERE id = %s AND is_done = TRUE",
-                (task_id,),
+                "UPDATE tasks SET is_done = FALSE, done_at = NULL, "
+                "notion_pending = notion_pending + %s WHERE id = %s AND is_done = TRUE",
+                (_queued(), task_id),
             )
             return cur.rowcount > 0
 
 
 def delete_task(task_id: int) -> bool:
+    """Delete a task and queue its Notion page (if any) for archiving."""
     with _conn() as conn:
         with conn.cursor() as cur:
+            if _queued():
+                cur.execute(
+                    "INSERT IGNORE INTO notion_archive_queue (page_id) "
+                    "SELECT notion_page_id FROM tasks "
+                    "WHERE id = %s AND notion_page_id IS NOT NULL",
+                    (task_id,),
+                )
             cur.execute("DELETE FROM tasks WHERE id = %s", (task_id,))
             return cur.rowcount > 0
 
@@ -350,15 +372,16 @@ _RESTORE_COLUMNS = ("id", "raw_text", "title", "category", "due_date", "created_
 def restore_task(task: dict, attachments: list[dict]) -> bool:
     """Re-insert a previously deleted task under its original ID, with attachments.
     The Notion link is not restored (the old page was archived)."""
-    cols = [c for c in _RESTORE_COLUMNS if c in task]
+    row = {c: task[c] for c in _RESTORE_COLUMNS if c in task}
+    row["notion_pending"] = _queued()  # gets a new Notion page
     with _conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT 1 FROM tasks WHERE id = %s", (task["id"],))
             if cur.fetchone():
                 return False
             cur.execute(
-                f"INSERT INTO tasks ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))})",
-                tuple(task[c] for c in cols),
+                f"INSERT INTO tasks ({', '.join(row)}) VALUES ({', '.join(['%s'] * len(row))})",
+                tuple(row.values()),
             )
             for a in attachments:
                 cur.execute(
@@ -384,30 +407,26 @@ def get_task(task_id: int) -> dict | None:
             return cur.fetchone()
 
 
-def update_task(task_id: int, **fields) -> bool:
+def update_task(task_id: int, *, from_notion: bool = False, **fields) -> bool:
+    """Update the given columns. from_notion=True: don't queue the change for a push."""
     allowed = {"title", "category", "due_date", "is_priority",
                "recurrence", "remind_at", "remind_sent"}
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
         return False
+    queued = 0 if from_notion or not _NOTION_FIELDS & updates.keys() else _queued()
     set_clause = ", ".join(f"{k} = %s" for k in updates)
     with _conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                f"UPDATE tasks SET {set_clause} WHERE id = %s",
-                (*updates.values(), task_id),
+                f"UPDATE tasks SET {set_clause}, notion_pending = notion_pending + %s WHERE id = %s",
+                (*updates.values(), queued, task_id),
             )
             return cur.rowcount > 0
 
 
 def set_priority(task_id: int, is_priority: bool) -> bool:
-    with _conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "UPDATE tasks SET is_priority = %s WHERE id = %s",
-                (bool(is_priority), task_id),
-            )
-            return cur.rowcount > 0
+    return update_task(task_id, is_priority=bool(is_priority))
 
 
 def defer_task(task_id: int, days: int = 1) -> date | None:
@@ -488,7 +507,12 @@ def add_attachment(task_id: int, file_id: str, file_unique_id: str,
                 "file_name, mime_type, caption) VALUES (%s,%s,%s,%s,%s,%s,%s)",
                 (task_id, file_id, file_unique_id, kind, file_name, mime_type, caption),
             )
-            return conn.insert_id()
+            attachment_id = conn.insert_id()
+            cur.execute(
+                "UPDATE tasks SET notion_pending = notion_pending + %s WHERE id = %s",
+                (_queued(), task_id),
+            )
+            return attachment_id
 
 
 def get_attachments(task_id: int) -> list[dict]:
@@ -511,7 +535,13 @@ def count_attachments(task_id: int) -> int:
             return int(row["c"]) if row else 0
 
 
-def set_notion_page_id(task_id: int, page_id: str, synced_at: datetime | None = None) -> None:
+# ---------------------------------------------------------------------------
+# Notion queue. tasks.notion_pending counts changes not yet pushed to Notion;
+# notion.push_pending() works through it.
+# ---------------------------------------------------------------------------
+
+def set_notion_synced(task_id: int, page_id: str, synced_at: datetime | None) -> None:
+    """Link the task to its page and remember up to when we know the page's content."""
     with _conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -520,16 +550,59 @@ def set_notion_page_id(task_id: int, page_id: str, synced_at: datetime | None = 
             )
 
 
-def get_tasks_without_notion_page() -> list[dict]:
-    """Return open tasks that have no linked Notion page yet."""
+def clear_notion_pending(task_id: int, seen: int) -> None:
+    """Take the task off the queue unless it changed since notion_pending was `seen`."""
     with _conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("""
-                SELECT * FROM tasks
-                WHERE notion_page_id IS NULL
-                ORDER BY created_at ASC
-            """)
-            return cur.fetchall()
+            cur.execute(
+                "UPDATE tasks SET notion_pending = 0 WHERE id = %s AND notion_pending = %s",
+                (task_id, seen),
+            )
+
+
+def get_notion_pending_ids() -> list[int]:
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM tasks WHERE notion_pending > 0 ORDER BY id")
+            return [row["id"] for row in cur.fetchall()]
+
+
+def queue_tasks_without_notion_page(include_done: bool = False) -> int:
+    """Queue every task that has no Notion page yet. Returns how many there are."""
+    where = "notion_page_id IS NULL" + ("" if include_done else " AND is_done = FALSE")
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT COUNT(*) AS c FROM tasks WHERE {where}")
+            count = int(cur.fetchone()["c"])
+            cur.execute(f"UPDATE tasks SET notion_pending = notion_pending + 1 WHERE {where}")
+            return count
+
+
+def get_task_id_by_notion_page(page_id: str) -> int | None:
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM tasks WHERE notion_page_id = %s LIMIT 1", (page_id,))
+            row = cur.fetchone()
+            return row["id"] if row else None
+
+
+def queue_notion_archive(page_id: str) -> None:
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("INSERT IGNORE INTO notion_archive_queue (page_id) VALUES (%s)", (page_id,))
+
+
+def get_notion_archive_queue() -> list[str]:
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT page_id FROM notion_archive_queue")
+            return [row["page_id"] for row in cur.fetchall()]
+
+
+def unqueue_notion_archive(page_id: str) -> None:
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM notion_archive_queue WHERE page_id = %s", (page_id,))
 
 
 def get_stats() -> list[dict]:

@@ -32,43 +32,52 @@ BASE_DIR = Path(__file__).parent
 CREDENTIALS_FILE = BASE_DIR / "credentials.json"
 TOKEN_FILE = BASE_DIR / "token.json"
 
+# Calendars to include besides the primary one: comma-separated names, exactly as
+# Google Calendar shows them. Read here rather than in config.py so that the
+# one-time login below works on a machine without the bot's .env.
+CALENDAR_NAMES = {
+    name.strip() for name in os.environ.get("CALENDAR_NAMES", "").split(",") if name.strip()
+}
 
-def _get_service():
+
+def _get_service(*, interactive: bool = False):
+    """interactive=True may open a browser to log in. Never use it on the server:
+    the login waits forever there."""
     creds = None
     if TOKEN_FILE.exists():
         creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            try:
-                creds.refresh(Request())
-            except RefreshError as e:
+    if creds and creds.expired and creds.refresh_token:
+        try:
+            creds.refresh(Request())
+            TOKEN_FILE.write_text(creds.to_json())
+        except RefreshError as e:
+            if not interactive:
                 raise RuntimeError(
                     "Calendar token expired or revoked — re-run "
                     "`python google_calendar.py` locally and copy token.json "
                     f"to the server. ({e})"
                 ) from e
-            TOKEN_FILE.write_text(creds.to_json())
-        else:
-            # This only runs on first-time setup (needs a browser)
-            flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_FILE, SCOPES)
-            creds = flow.run_local_server(port=0)
-            TOKEN_FILE.write_text(creds.to_json())
+            creds = None  # log in again
+    if not creds or not creds.valid:
+        if not interactive:
+            raise RuntimeError(
+                "No usable token.json — run `python google_calendar.py` locally "
+                "and copy token.json to the server."
+            )
+        flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_FILE, SCOPES)
+        creds = flow.run_local_server(port=0)
+        TOKEN_FILE.write_text(creds.to_json())
     return build("calendar", "v3", credentials=creds)
 
 
-# Calendars to include by name. "primary" is always included regardless.
-# Add or remove names to match exactly what you see in Google Calendar.
-INCLUDED_CALENDARS = {"Arbeit", "DaiSyBio Birthdays", "https://rest.konzertmeister.app/api/v1/ical/ee473592-0fcc-4288-aa2a-21d2cf07b749?hideNegative=true"}
-
-
 def _get_calendar_ids(service) -> list[str]:
-    """Return calendarIds for primary + any calendar whose name is in INCLUDED_CALENDARS."""
+    """Return calendarIds for primary + any calendar whose name is in CALENDAR_NAMES."""
     cal_ids = ["primary"]
     page_token = None
     while True:
         response = service.calendarList().list(pageToken=page_token).execute()
         for cal in response.get("items", []):
-            if cal.get("summary") in INCLUDED_CALENDARS:
+            if cal.get("summary") in CALENDAR_NAMES:
                 cal_ids.append(cal["id"])
         page_token = response.get("nextPageToken")
         if not page_token:
@@ -189,5 +198,6 @@ def fmt_events_for_summary(events: dict) -> str:
 # Run this directly on your LOCAL machine to do the one-time OAuth flow
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
+    _get_service(interactive=True)
     events = get_events()
     print(fmt_events_for_summary(events))

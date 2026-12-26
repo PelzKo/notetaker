@@ -3,23 +3,14 @@ Called by cron every morning. Sends the daily summary to Telegram.
 Cron entry example:
   0 8 * * * /usr/bin/python3.11 /home/YOU/todobot/scheduler.py >> /var/log/todobot_cron.log 2>&1
 """
-import httpx
 from datetime import date, timedelta
 
-import config
 import db
 import google_calendar
 import notion
 import interesting_reads
 from formatting import fmt_task_line
-from parsing import split_message
-
-
-def send_message(text: str):
-    url = f"https://api.telegram.org/bot{config.TELEGRAM_TOKEN}/sendMessage"
-    for chunk in split_message(text):
-        resp = httpx.post(url, json={"chat_id": config.TELEGRAM_CHAT_ID, "text": chunk}, timeout=15)
-        resp.raise_for_status()
+from telegram_send import send
 
 
 def build_summary() -> str:
@@ -74,16 +65,19 @@ def _run_notion_sync() -> None:
     if not notion.enabled():
         return
     changes = notion.sync_from_notion()
-    if changes:
+    if changes is None:
+        print("scheduler: Notion could not be read, skipping sync")
+    elif changes:
         lines = ["🔄 Synced from Notion:"] + [f"• {c}" for c in changes]
-        send_message("\n".join(lines))
+        send("\n".join(lines))
 
 
 def main():
-    db.init_db()
-    _run_notion_sync()
-    summary = build_summary()
-    send_message(summary)
+    try:
+        _run_notion_sync()
+    except Exception as exc:  # noqa: BLE001 - a failed sync must not cost us the summary
+        print(f"scheduler: Notion sync failed: {type(exc).__name__}: {exc}")
+    send(build_summary())
 
 
 if __name__ == "__main__":
